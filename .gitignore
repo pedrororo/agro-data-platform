@@ -7,3 +7,5 @@ data/
 *.xls
 *.xlsx
 *.parquet
+docs/worker/agent.log
+docs/worker/final.md

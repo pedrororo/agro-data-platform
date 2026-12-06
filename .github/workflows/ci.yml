@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Testes unitários
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -B -m unittest discover -s tests -v
+
+  bundle-validate:
+    name: Validação do bundle
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    environment: databricks-dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@v1.22.1
+      - name: Validar configuração no workspace
+        env:
+          DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          BUNDLE_VAR_catalog: ${{ vars.DATABRICKS_CATALOG || 'workspace' }}
+          BUNDLE_VAR_schema: ${{ vars.DATABRICKS_SCHEMA || 'fase1' }}
+        run: |
+          if [ -z "$DATABRICKS_HOST" ] || [ -z "$DATABRICKS_TOKEN" ]; then
+            echo 'Configure DATABRICKS_HOST e DATABRICKS_TOKEN no ambiente databricks-dev.' >&2
+            exit 1
+          fi
+          databricks bundle validate -t dev

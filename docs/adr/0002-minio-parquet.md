@@ -1,5 +1,7 @@
 # ADR 0002 — MinIO + Parquet como armazenamento
 
+**Substituída por 0005** ([Databricks Free Edition](0005-databricks-free-edition.md)).
+
 **Status:** aceita (2026-11-07)
 
 ## Contexto

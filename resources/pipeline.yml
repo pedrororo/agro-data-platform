@@ -1,0 +1,9 @@
+resources:
+  pipelines:
+    agro_lakehouse:
+      name: agro-lakehouse
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true
+      edition: ADVANCED
+      # Pipeline libraries will be added once the datasets can be tested in a workspace.
