@@ -1,173 +1,161 @@
-# Fase 1 — Ingestão confiável de preços agro e indicadores econômicos
+# Fase 1 — Lakehouse Databricks para preços agro e indicadores econômicos
 
 | | |
 |---|---|
-| **Status** | Rascunho para revisão |
-| **Autor** | pedrororo |
-| **Data** | 2026-11-07 |
-| **Próxima fase** | Fase 2 — modelagem com dbt (fora deste documento) |
+| **Status** | Desenho + ingestão local |
+| **Data da revisão** | 2026-12-06 |
+| **Próxima fase** | Fase 2 — modelagem com dbt |
 
-## 1. Contexto
+## Escopo
 
-Hoje os preços do Cepea vivem no repositório `big_data`: planilhas baixadas à mão, convertidas por um script
-que depende do LibreOffice, sem histórico do que chegou quando, sem validação e sem jeito de reprocessar com
-segurança. Indicadores como dólar, Selic e IPCA não são coletados.
-
-A Fase 1 cria a **base de uma plataforma de dados**: coletar, guardar o original, validar e padronizar —
-de forma que rodar de novo nunca estrague nada.
-
-## 2. Objetivos e não-objetivos
-
-**Objetivos**
-1. Coletar automaticamente séries do Banco Central (SGS) e ingerir planilhas do Cepea deixadas numa caixa de entrada.
-2. Guardar **todo arquivo original, imutável**, com data de ingestão e hash.
-3. Publicar uma camada **bronze** em Parquet com um esquema único para todas as séries.
-4. **Idempotência:** rodar a mesma ingestão duas vezes gera exatamente o mesmo resultado.
-5. **Backfill:** carregar o histórico desde 2010 respeitando os limites da API.
-6. Arquivo inválido **nunca** entra no bronze: vai para quarentena com o motivo.
-
-**Não-objetivos (agora)**
-- Modelagem analítica, joins entre séries, star schema → Fase 2 (dbt).
-- Dashboards → Fase 4 (portal-dashboards / Metabase).
-- Nuvem, Terraform → Fase 7. Tudo roda local em Docker, mas com o mesmo modelo de um S3.
-
-## 3. Fontes
-
-| Fonte | Como chega | Séries | Periodicidade | Limites e cuidados |
-|---|---|---|---|---|
-| **BCB SGS** (API pública, JSON) | Airflow consulta a API | 1 (dólar PTAX venda), 11 (Selic diária), 433 (IPCA mensal) | diária / mensal | Séries diárias: janela máxima de **10 anos** por consulta (HTTP 406 acima disso). Datas `dd/mm/aaaa`, valores como texto. |
-| **Cepea** (planilhas `.xls`/`.xlsx`) | **Depósito manual** no bucket `inbox` | milho, suíno vivo (PR, SC, RS, SP, MG), carcaça especial, dólar Cepea | diária (dias úteis) | O site bloqueia acesso automatizado (Cloudflare + robots.txt) — **não fazemos scraping**. O `.xls` só abre com `xlrd` em modo tolerante (`ignore_workbook_corruption`). Decimais com vírgula. |
-
-Formato observado das planilhas do Cepea (todas iguais até hoje):
-
-```
-linha 0   "<Produto> | <NOME DO INDICADOR>"
-linha 1   "Nota"   | "<unidade, ex.: Preço recebido pelo produtor R$/Kg sem ICMS>"
-linha 2   "Fonte"  | "Cepea"
-linha 3   "Data"   | "À vista R$" | ["À vista US$"]
-linha 4+  dd/mm/aaaa | 3,92 | ...
-```
-
-Esse cabeçalho é o nosso **contrato**: se ele mudar, o arquivo vai para a quarentena em vez de gerar dados errados.
-
-## 4. Arquitetura
+A entrega inicial consulta e interpreta BCB SGS e IBGE SIDRA em Python, com testes
+locais e um esqueleto de Declarative Automation Bundle (Databricks Asset Bundle).
+A fase demonstra, após implementação e execução no workspace, a trilha do arquivo
+original à tabela Delta, a governança com Unity Catalog e as métricas de qualidade
+do Lakeflow Spark Declarative Pipelines (ex-DLT). Os endpoints, as séries e os termos
+estão no [inventário de fontes](fontes-de-dados.md).
 
 ```mermaid
 flowchart LR
-  BCB[API BCB SGS] -->|DAG bcb_sgs<br/>diária + backfill| L[(landing<br/>originais imutáveis)]
-  U[Você: planilha do Cepea] -->|upload| I[(inbox)]
-  I -->|DAG cepea_inbox<br/>detecta, valida| L
-  I -->|inválido| Q[(quarentena<br/>+ motivo)]
-  L -->|padroniza| B[(bronze<br/>Parquet)]
-  B --> D[DuckDB<br/>consultas ad hoc]
-  B -.-> F2[Fase 2: dbt]
+  APIs["BCB SGS · IBGE SIDRA"] --> Local["Coleta Python local"]
+  Local --> Volume["Volume gerenciado · originais e manifestos"]
+  Volume --> Bronze["Lakeflow · Bronze Delta"]
+  Bronze --> Stage["Lakeflow · preparo Silver e expectations"]
+  Stage --> Silver["Job SQL · MERGE em Silver Delta"]
+  Silver --> Gold["Gold · indicadores e preços mensais"]
+  Stage --> Quarentena["Quarentena e eventos do pipeline"]
+  Precos["Preços autorizados ou sintéticos"] --> Gold
 ```
 
-**Componentes (docker compose)**
-- **Airflow 3** (LocalExecutor, banco de metadados Postgres): orquestração, retries, backfills, histórico.
-- **MinIO**: armazenamento compatível com S3 — buckets `inbox`, `landing`, `quarentena`, `bronze`.
-- **DuckDB**: ler o bronze direto do MinIO para conferências e exploração.
-- Código Python das tarefas em um pacote próprio (`agro/`), **testável sem o Airflow**. As DAGs só orquestram.
+## Coleta e bronze
 
-## 5. Camadas e caminhos
+1. Buscar as APIs fora do workspace, com timeout, respeito a `Retry-After` e até uma
+   requisição por segundo entre as fontes. Repetir falhas transitórias com espera
+   crescente. Avançar o marcador de coleta após confirmar o lote. Consultar janelas
+   sobrepostas para capturar revisões e dividir o backfill do SGS em janelas anuais.
+   O SGS rejeita consultas de séries diárias que excedam dez anos.
+2. Salvar cada resposta JSON ou CSV byte a byte, com SHA-256 e um manifesto separado
+   que registra URL, parâmetros, instante UTC da coleta, formato e caminho. Um caminho
+   determinístico usa fonte, consulta e hash. Uma nova versão do conteúdo ganha outro
+   caminho. Depositar os arquivos no volume pela interface do workspace ou pela CLI.
+3. No workspace, usar `/Volumes/<catalogo>/fase1/landing/{bcb,ibge,conab}/` para dados
+   de cada fonte, `manifests/` para metadados e `quarentena/` para erros de arquivo.
+   Criar tabelas bronze Delta por formato/fonte. O Auto Loader em modo de listagem
+   detecta arquivos novos em cada prefixo. No Lakeflow, `STREAM read_files(...)` fica
+   em uma streaming table, com checkpoint gerenciado pelo pipeline e schema explícito.
+   Tratar arrays JSON com leitura multilinha quando necessário e reconhecer a linha de
+   rótulos do SIDRA. Registrar caminho, SHA-256 e coleta junto à linha de origem. Manter
+   valores brutos como texto e preservar campos resgatados e registros inválidos
+   para auditoria.
+4. Para uma carga manual pequena, `COPY INTO` é uma alternativa para carregar o volume
+   em uma tabela bronze Delta criada previamente. Usar o controle de arquivos carregados
+   do comando e arquivos imutáveis. Cada tabela bronze tem um único mecanismo de carga.
 
-| Camada | Conteúdo | Regra |
-|---|---|---|
-| `inbox/cepea/` | o que você sobe | temporário; após processar o arquivo sai daqui |
-| `landing/` | resposta da API / arquivo original, byte a byte | **append-only**, nunca sobrescreve; nome inclui hash |
-| `quarentena/` | arquivo rejeitado + `motivo.json` | nunca é lido pelo bronze |
-| `bronze/` | Parquet padronizado | partição inteira é **reescrita** a cada processamento |
+Referências de [Auto Loader com Unity Catalog](https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/unity-catalog)
+e [COPY INTO](https://docs.databricks.com/aws/en/sql/language-manual/delta-copy-into).
 
+## Silver e expectativas
+
+A tabela gerenciada `<catalogo>.fase1.silver_observacoes` tem uma linha por
+`(serie_id, data)`. O BCB usa o código SGS na identidade. O SIDRA identifica a série
+pela tabela, variável, nível territorial, território e categorias. `data` usa
+`DATE` com o dia da observação ou o início do mês/ano. O esquema guarda
+`valor DECIMAL(24,10)`, `unidade STRING`, `fonte STRING`, `status_valor STRING`,
+`coletado_em TIMESTAMP`, `hash_origem STRING` e `arquivo_origem STRING`.
+Marcadores oficiais de ausência/sigilo podem gerar valor nulo com status explícito.
+Valores inválidos vão para quarentena. Zero e deflação são observações válidas.
+
+O pipeline prepara a silver por uma tabela de estágio. Em bronze, usar `EXPECT`
+para medir presença dos campos e preservar linhas ruins. No estágio, encaminhar
+rejeitados e seus motivos a uma tabela de quarentena e aplicar
+`ON VIOLATION DROP ROW` ao ramo válido. Uma chave inválida no conjunto que segue
+para o `MERGE` deve disparar `ON VIOLATION FAIL UPDATE`.
+
+```sql
+CONSTRAINT chave_observacao EXPECT (serie_id IS NOT NULL AND data IS NOT NULL)
+  ON VIOLATION FAIL UPDATE,
+CONSTRAINT valor_interpretavel EXPECT (
+  status_valor IS NOT NULL AND status_valor <> 'invalido'
+)
+  ON VIOLATION DROP ROW
 ```
-landing/bcb/serie=1/2026-11-07T03-00-00Z_<sha256[:12]>.json
-landing/cepea/milho/2026-11-07T14-22-10Z_<sha256[:12]>.xls
-bronze/serie=bcb_dolar_ptax_venda/ano=2025/dados.parquet
-```
 
-**Esquema do bronze (todas as séries)**
+Consultar a aba de qualidade e o log de eventos para registrar linhas lidas,
+aceitas e descartadas por execução. Usar o erro da atualização para falhas que
+interrompem um fluxo. Antes do `MERGE`, aplicar uma verificação de unicidade do
+lote, pois a expectation do Lakeflow avalia cada linha. Documentação de
+[expectations e ações](https://docs.databricks.com/aws/en/ldp/expectations).
 
-| coluna | tipo | exemplo |
-|---|---|---|
-| `data` | date | 2025-02-28 |
-| `serie` | string | `cepea_milho_avista_brl` |
-| `valor` | decimal(18,6) | 87.490000 |
-| `unidade` | string | `R$/saca 60kg` |
-| `fonte` | string | `cepea` / `bcb` |
-| `arquivo_origem` | string | caminho no `landing` |
-| `ingerido_em` | timestamp (UTC) | 2026-11-07T14:22:10Z |
+O `MERGE` roda depois do pipeline, com alvo Delta gerenciado pelo Unity Catalog
+fora do conjunto de tabelas do pipeline. Deduplicar por `(serie_id, data)` antes
+da escrita, reter o registro válido da coleta mais recente e tratar valores
+conflitantes da mesma série/data/coleta como erro. Empates entre duplicatas
+equivalentes usam o hash de origem. Inserir chaves novas e atualizar apenas
+quando o par (instante da primeira coleta do arquivo, hash) da candidata é
+posterior ao armazenado. Um reenvio conserva o manifesto e o timestamp originais.
+Executar com uma única tarefa escritora e sem sobreposição de execuções.
+A tarefa de gold roda após a confirmação do `MERGE`.
 
-O catálogo de séries (`config/series.yml`) define cada `serie`, sua fonte, unidade, o título esperado no
-cabeçalho do Cepea e a coluna de valor. **A série é identificada pelo título dentro do arquivo, não pelo nome do arquivo.**
+## Gold mensal
 
-## 6. Fluxos
+Produzir duas relações mensais e juntá-las por mês. A primeira contém uma linha por
+mês nacional, com PTAX médio diário, IPCA do mês e meta Selic de fim de mês.
+A segunda contém uma linha por mês, produto, praça/UF e unidade de preço, com média
+das observações diárias e contagem de dias observados. No resultado, uma linha tem
+a granularidade da relação de preços. Fazer `LEFT JOIN` dos preços aos indicadores
+nacionais, mantendo nulos se faltar um indicador no mês. Guardar fonte de preço e
+unidade para não misturar índices, preços, regiões ou frequências. O recorte anual
+da PAM serve de contexto em uma relação anual à parte.
 
-### DAG `bcb_sgs`
-- Diária. Para cada série, consulta `[data_lógica − 10 dias, data_lógica]`.
-- Grava a resposta crua no `landing` e reescreve as partições `ano=` afetadas do bronze.
-- **Backfill:** o Airflow divide o histórico em execuções; nenhuma consulta passa de 10 anos.
-- Retries com espera exponencial; timeout em toda chamada HTTP.
+A especificação abrange uma gold com preços Cepea no uso privado local. Uma execução
+que use o snapshot no workspace depende de autorização do Cepea. Para demonstrar a
+mesma junção na Free Edition, usar preços sintéticos marcados ou uma série aberta com
+termos verificados. A [ADR 0006](../adr/0006-cepea-como-snapshot.md) registra os critérios
+de uso.
 
-### DAG `cepea_inbox`
-- A cada 15 minutos lista `inbox/cepea/`. Para cada arquivo:
-  1. calcula o sha256 — **mesmo conteúdo já visto → ignora** (duplicata);
-  2. lê com pandas e valida o contrato do cabeçalho, as datas e os números;
-  3. válido → copia para `landing` e reescreve as partições afetadas do bronze;
-     inválido → move para `quarentena` com `motivo.json`;
-  4. remove do `inbox`.
+## Execução com as cotas da Free Edition
 
-## 7. Confiabilidade — as regras que tornam isso "de produção"
+Usar um workspace, um metastore, um catálogo gravável com esquema de desenvolvimento,
+um volume gerenciado e um SQL warehouse de até `2X-Small`. O caminho previsto usa um
+pipeline serverless por disparo, sem clusters próprios, e um Job com uma execução
+concorrente. Sequenciar pipeline, `MERGE` e gold reduz a pressão sobre o limite de
+cinco tarefas de Jobs concorrentes por conta e um pipeline ativo por tipo. A coleta
+local contorna a restrição de saída de rede por desenho. Um lote curto serve para
+validar o fluxo antes de expandir o histórico. A cota de uso justo pode deixar o
+compute indisponível até o fim do dia ou, em casos extremos, do mês. Os originais
+e os marcadores permitem continuar após o restabelecimento.
 
-1. **Idempotência:** caminhos e partições são determinísticos; reprocessar substitui, nunca duplica.
-2. **Imutabilidade do original:** qualquer bronze pode ser reconstruído a partir do `landing`.
-3. **Falhar alto e cedo:** dado estranho vai para a quarentena; a DAG avisa. Nada de "seguir com o que deu".
-4. **Sobreposição de datas:** quando dois arquivos cobrem o mesmo dia da mesma série, vale o **mais recente ingerido** (a decidir — ver §10).
-5. **Observabilidade mínima:** cada execução registra linhas lidas / gravadas / rejeitadas por série.
+Limites detalhados na [ADR 0005](../adr/0005-databricks-free-edition.md) e na
+[documentação da Free Edition](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations).
 
-## 8. Testes
+## Bundle e CI
 
-| Tipo | O que cobre |
+| Caminho | Conteúdo |
 |---|---|
-| Unidade (`pytest`) | parser do Cepea com arquivos reais de exemplo; conversão de datas e decimais; catálogo de séries |
-| Contrato | arquivos de fixture **quebrados de propósito**: cabeçalho trocado, coluna nova, data inválida, planilha vazia → todos devem ir para a quarentena |
-| Idempotência | processar o mesmo lote duas vezes → bronze idêntico (mesmo hash) |
-| DAGs | todas as DAGs importam sem erro (teste de integridade) |
-| Integração | ponta a ponta contra o MinIO do compose |
-| CI | GitHub Actions roda tudo a cada push, como no portal |
+| `databricks.yml` | Bundle, alvo `dev`, catálogo/esquema e exclusões de sincronização. |
+| `resources/pipeline.yml` | Declaração inicial de um pipeline serverless. |
+| `src/ingest/` | Clientes HTTP e parsers Python. Em etapa futura, o código Lakeflow e as tarefas SQL terão entradas próprias no bundle. |
+| `tests/` | Testes unitários e fixtures de respostas reais do BCB e IBGE. |
+| `.github/workflows/ci.yml` | `unittest` em push e pull request, com validação autenticada do bundle por disparo manual. |
 
-## 9. Critérios de pronto
+`databricks bundle validate -t dev` usa a identidade autenticada no workspace.
+No CI essa validação é opt-in via `workflow_dispatch`, com o ambiente GitHub
+`databricks-dev` na branch padrão, a variável `DATABRICKS_HOST` e o segredo
+`DATABRICKS_TOKEN` quando o workspace permite token de acesso. As variáveis
+`DATABRICKS_CATALOG` e `DATABRICKS_SCHEMA` podem ajustar os nomes no CI. A validação local autenticada também
+pode usar um perfil OAuth interativo. O esqueleto precisa das definições de datasets
+e tarefas e das permissões no workspace para deploy e execução. A validação do
+bundle, por si só, não executa o pipeline. Referências de
+[comandos do bundle](https://docs.databricks.com/aws/en/dev-tools/cli/bundle-commands)
+e [autenticação da CLI](https://docs.databricks.com/aws/en/dev-tools/cli/authentication).
 
-- [ ] `docker compose up` sobe Airflow (UI em `localhost:8080`) e MinIO (console em `localhost:9001`).
-- [ ] Backfill do BCB desde 2010-01-01 concluído sem consultas acima de 10 anos.
-- [ ] As 8 planilhas do `big_data` sobem pelo `inbox` e aparecem no bronze.
-- [ ] Rodar tudo de novo não muda nenhum byte do bronze.
-- [ ] Uma planilha com cabeçalho alterado vai para a quarentena com motivo legível.
-- [ ] Consulta no DuckDB compara o dólar do Cepea com o PTAX do BCB no mesmo dia.
-- [ ] Testes e CI verdes; README explica como rodar e como adicionar uma série.
+## Verificação
 
-## 10. Perguntas para você (responda antes de começarmos o código)
-
-Estas são decisões e raciocínios de engenheiro sênior. Escreva sua resposta embaixo de cada uma.
-
-1. Por que guardar o arquivo original no `landing` se já temos o Parquet no bronze? Dê um cenário real em que isso salva o projeto.
-2. Por que identificar a série pelo **título dentro do arquivo** e não pelo nome do arquivo?
-3. A DAG diária do BCB busca os últimos **10 dias**, não só o dia. Que problema isso resolve? Qual o custo?
-4. Dois arquivos do Cepea cobrem o mesmo dia com valores diferentes. Quem vence? (O §7 sugere "o mais recente" — você concorda? Que risco isso tem?)
-5. Por que o código das tarefas fica fora das DAGs, num pacote `agro/` separado?
-6. O que deveria acontecer se o BCB ficar fora do ar por 3 dias seguidos?
-
-## 11. Labs planejados para esta fase (quebrar → observar → consertar)
-
-Só os "tickets" — as causas você descobre:
-
-- "A carga do histórico do dólar falhou com erro 406."
-- "Rodei a DAG duas vezes e agora o bronze tem o dobro de linhas."
-- "O Cepea mudou a planilha e o preço do milho virou 0,0."
-- "Um arquivo ficou preso no inbox e nunca foi processado."
-- "O BCB ficou 3 dias fora e agora faltam dias no bronze."
-
-## 12. Decisões registradas (ADRs)
-
-- [0001 — Airflow 3 como orquestrador](../adr/0001-airflow.md)
-- [0002 — MinIO + Parquet como armazenamento](../adr/0002-minio-parquet.md)
-- [0003 — Cepea por depósito manual, sem scraping](../adr/0003-cepea-deposito-manual.md)
-- [0004 — Ler planilhas com pandas/xlrd, sem LibreOffice](../adr/0004-sem-libreoffice.md)
+- **Local agora:** Python 3.10+, biblioteca padrão, amostras pequenas e
+  `python -B -m unittest discover -s tests -v`. Os parsers são funções puras.
+  Os testes não dependem das APIs ao vivo nem de Spark.
+- **Workspace, após implementar:** guardar os originais no volume, processar um
+  lote, inspecionar esquema e chaves no Unity Catalog, repetir o lote e confirmar
+  que a contagem e os valores da silver permanecem iguais. Inserir um registro
+  inválido em um lote de teste para observar a expectation e a quarentena.
+  Consultar a gold e registrar os resultados reais das atualizações.

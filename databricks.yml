@@ -1,0 +1,25 @@
+bundle:
+  name: agro-data-platform
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Catálogo existente no Unity Catalog.
+    default: workspace
+  schema:
+    description: Esquema de desenvolvimento existente no catálogo.
+    default: fase1
+
+sync:
+  exclude:
+    - data/**
+    - legacy/**
+    - docs/**
+    - tests/**
+
+targets:
+  dev:
+    default: true
+    mode: development

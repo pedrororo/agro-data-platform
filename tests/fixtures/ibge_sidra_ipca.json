@@ -1,0 +1,62 @@
+[
+  {
+    "NC": "Nível Territorial (Código)",
+    "NN": "Nível Territorial",
+    "MC": "Unidade de Medida (Código)",
+    "MN": "Unidade de Medida",
+    "V": "Valor",
+    "D1C": "Brasil (Código)",
+    "D1N": "Brasil",
+    "D2C": "Variável (Código)",
+    "D2N": "Variável",
+    "D3C": "Mês (Código)",
+    "D3N": "Mês",
+    "D4C": "Geral, grupo, subgrupo, item e subitem (Código)",
+    "D4N": "Geral, grupo, subgrupo, item e subitem"
+  },
+  {
+    "NC": "1",
+    "NN": "Brasil",
+    "MC": "2",
+    "MN": "%",
+    "V": "0.96",
+    "D1C": "1",
+    "D1N": "Brasil",
+    "D2C": "63",
+    "D2N": "IPCA - Variação mensal",
+    "D3C": "202501",
+    "D3N": "janeiro 2025",
+    "D4C": "7170",
+    "D4N": "1.Alimentação e bebidas"
+  },
+  {
+    "NC": "1",
+    "NN": "Brasil",
+    "MC": "2",
+    "MN": "%",
+    "V": "0.70",
+    "D1C": "1",
+    "D1N": "Brasil",
+    "D2C": "63",
+    "D2N": "IPCA - Variação mensal",
+    "D3C": "202502",
+    "D3N": "fevereiro 2025",
+    "D4C": "7170",
+    "D4N": "1.Alimentação e bebidas"
+  },
+  {
+    "NC": "1",
+    "NN": "Brasil",
+    "MC": "2",
+    "MN": "%",
+    "V": "1.17",
+    "D1C": "1",
+    "D1N": "Brasil",
+    "D2C": "63",
+    "D2N": "IPCA - Variação mensal",
+    "D3C": "202503",
+    "D3N": "março 2025",
+    "D4C": "7170",
+    "D4N": "1.Alimentação e bebidas"
+  }
+]

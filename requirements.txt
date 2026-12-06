@@ -1,0 +1,1 @@
+# A ingestão local e os testes usam apenas a biblioteca padrão do Python 3.10+.
